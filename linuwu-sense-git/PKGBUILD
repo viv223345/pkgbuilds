@@ -1,0 +1,123 @@
+# Maintainer: you <you@example.com>
+#
+# Linuwu-Sense (Acer Predator/Nitro WMI kernel module), built WITHOUT DKMS.
+#
+# The module is compiled in build() against every kernel that has headers
+# installed (/usr/lib/modules/*/build) and shipped in that kernel's
+# extramodules/ directory. Consequence: after a kernel upgrade the package must be
+# rebuilt (`yay -Bi .` / `makepkg -si` in this directory). A pacman hook is
+# included that reminds you when linux/linux-lts/linux-zen/linux-hardened update.
+#
+# Requirements: headers for each kernel you run (linux-headers, linux-lts-headers, ...).
+# Not handled: Secure Boot / module signing (upstream's optional MOK signing is skipped).
+
+pkgname=linuwu-sense-git
+pkgver=1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Acer Predator/Nitro kernel module (turbo, fans, RGB, battery limiter), built per kernel without DKMS'
+arch=('x86_64')
+url='https://github.com/0x7375646F/Linuwu-Sense'
+license=('GPL-3.0-only')
+depends=('kmod' 'python')
+makedepends=('git' 'zstd')
+optdepends=('python-gobject: Turbo OSD popup and Penguin Sense app'
+            'gtk3: Turbo OSD popup and Penguin Sense app')
+provides=('linuwu-sense')
+conflicts=('linuwu-sense' 'linuwu-sense-dkms')
+source=('Linuwu-Sense::git+https://github.com/0x7375646F/Linuwu-Sense.git')
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/Linuwu-Sense"
+  printf '1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  local d kver found=0
+  for d in /usr/lib/modules/*/build; do
+    [[ -e $d ]] || continue
+    kver=${d%/build}; kver=${kver##*/}
+    msg2 "Building linuwu_sense for kernel $kver"
+    rm -rf "$srcdir/build-$kver"
+    cp -r "$srcdir/Linuwu-Sense" "$srcdir/build-$kver"
+    make -C "$d" M="$srcdir/build-$kver" modules
+    found=1
+  done
+  if (( ! found )); then
+    error "No kernel headers found in /usr/lib/modules/*/build (install linux-headers or your kernel's headers package)."
+    return 1
+  fi
+}
+
+package() {
+  local d kver
+
+  # --- kernel module(s), one per kernel it was built for ---
+  for d in "$srcdir"/build-*/; do
+    d=${d%/}; kver=${d##*/build-}
+    install -Dm644 "$d/src/linuwu_sense.ko" \
+      "$pkgdir/usr/lib/modules/$kver/extramodules/linuwu_sense.ko"
+    zstd -qf --rm "$pkgdir/usr/lib/modules/$kver/extramodules/linuwu_sense.ko"
+  done
+
+  cd "$srcdir/Linuwu-Sense"
+
+  # --- module config: blacklist in-kernel acer_wmi (conflicts), load ours at boot ---
+  install -d "$pkgdir/usr/lib/modprobe.d" "$pkgdir/usr/lib/modules-load.d"
+  echo 'blacklist acer_wmi' > "$pkgdir/usr/lib/modprobe.d/linuwu-sense.conf"
+  echo 'linuwu_sense'       > "$pkgdir/usr/lib/modules-load.d/linuwu_sense.conf"
+
+  # --- unload-at-shutdown unit (enable it yourself, see notes) ---
+  install -Dm644 linuwu_sense.service "$pkgdir/usr/lib/systemd/system/linuwu_sense.service"
+  sed -i 's|/sbin/rmmod|/usr/bin/rmmod|' "$pkgdir/usr/lib/systemd/system/linuwu_sense.service"
+
+  # --- sudo-less sysfs access: group + permissions (replaces upstream's tmpfiles logic) ---
+  install -d "$pkgdir/usr/lib/sysusers.d" "$pkgdir/usr/lib/tmpfiles.d"
+  echo 'g linuwu_sense -' > "$pkgdir/usr/lib/sysusers.d/linuwu-sense.conf"
+  cat > "$pkgdir/usr/lib/tmpfiles.d/linuwu-sense.conf" <<'EOF'
+z /sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/*_sense/* 0660 root linuwu_sense - -
+z /sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/four_zoned_kb/* 0660 root linuwu_sense - -
+EOF
+
+  # --- CLI helper ---
+  install -Dm755 Linuwu-Sense.py "$pkgdir/usr/bin/linuwu-sense"
+
+  # --- optional GUI bits (installed only if present upstream) ---
+  if [[ -f osd/linuwu_turbo_osd.py ]]; then
+    install -Dm755 osd/linuwu_turbo_osd.py "$pkgdir/usr/share/linuwu-sense/linuwu_turbo_osd.py"
+    sed 's|%h/.local/share/linuwu-sense|/usr/share/linuwu-sense|' osd/linuwu-turbo-osd.service \
+      > "$srcdir/linuwu-turbo-osd.service"
+    install -Dm644 "$srcdir/linuwu-turbo-osd.service" \
+      "$pkgdir/usr/lib/systemd/user/linuwu-turbo-osd.service"
+  fi
+  if [[ -f osd/penguin_sense.py ]]; then
+    install -Dm755 osd/penguin_sense.py "$pkgdir/usr/share/linuwu-sense/penguin_sense.py"
+    if [[ -f osd/penguin-sense.desktop ]]; then
+      sed 's|@PENGUIN_SENSE_SCRIPT@|/usr/share/linuwu-sense/penguin_sense.py|' osd/penguin-sense.desktop \
+        > "$srcdir/penguin-sense.desktop"
+      install -Dm644 "$srcdir/penguin-sense.desktop" \
+        "$pkgdir/usr/share/applications/penguin-sense.desktop"
+    fi
+    [[ -f osd/penguin-sense.png ]] && install -Dm644 osd/penguin-sense.png \
+      "$pkgdir/usr/share/icons/hicolor/128x128/apps/penguin-sense.png"
+  fi
+
+  # --- reminder hook: module must be rebuilt after kernel upgrades ---
+  install -d "$pkgdir/usr/share/libalpm/hooks"
+  cat > "$pkgdir/usr/share/libalpm/hooks/linuwu-sense-rebuild.hook" <<'EOF'
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = linux
+Target = linux-lts
+Target = linux-zen
+Target = linux-hardened
+
+[Action]
+Description = linuwu-sense: kernel upgraded, rebuild the package for the new kernel (yay -Bi in its PKGBUILD dir)
+When = PostTransaction
+Exec = /usr/bin/true
+EOF
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
