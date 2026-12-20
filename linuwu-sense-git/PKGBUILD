@@ -12,7 +12,7 @@
 # Not handled: Secure Boot / module signing (upstream's optional MOK signing is skipped).
 
 pkgname=linuwu-sense-git
-pkgver=1.0.r0.g0000000
+pkgver=1.0.r169.g4483b6c
 pkgrel=1
 pkgdesc='Acer Predator/Nitro kernel module (turbo, fans, RGB, battery limiter), built per kernel without DKMS'
 arch=('x86_64')
